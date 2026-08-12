@@ -2,11 +2,192 @@
 
 import threading
 from pathlib import Path
+from typing import Callable, List
 from unittest.mock import patch
 
 import pytest
 
 from app import downloader as dl
+from app.formats import FormatChoice
+
+
+def _make_request(tmp_path: Path, *, selector: str = "bestvideo+bestaudio/best") -> dl.DownloadRequest:
+    """A merge-requiring download request rooted in ``tmp_path``."""
+    return dl.DownloadRequest(
+        url="https://www.youtube.com/watch?v=abc123defgh",
+        title="My Test Video",
+        choice=FormatChoice(
+            label="144p MP4 (with audio)",
+            selector=selector,
+            kind="combined",
+            height=144,
+        ),
+        audio_only=False,
+        out_dir=tmp_path,
+    )
+
+
+def _fake_ydl(download_impl: Callable) -> type:
+    """Build a `yt_dlp.YoutubeDL` stand-in whose ``download`` runs ``impl``."""
+
+    class FakeYDL:
+        def __init__(self, opts):
+            self.opts = opts
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def download(self, urls):
+            return download_impl(self, urls)
+
+    return FakeYDL
+
+
+class CapturedSignals:
+    """Collects every signal a DownloadSignals instance emits."""
+
+    def __init__(self) -> None:
+        self.started: List[tuple] = []
+        self.progress: List[dict] = []
+        self.completed: List[str] = []
+        self.failed: List[tuple] = []
+        self.stopped: List[str] = []
+
+    def bind(self, signals: dl.DownloadSignals) -> None:
+        signals.started.connect(lambda title, status: self.started.append((title, status)))
+        signals.progress.connect(lambda d: self.progress.append(d))
+        signals.completed.connect(lambda path: self.completed.append(path))
+        signals.failed.connect(lambda msg, detail: self.failed.append((msg, detail)))
+        signals.stopped.connect(lambda reason: self.stopped.append(reason))
+
+
+def _run_task(request: dl.DownloadRequest, download_impl: Callable,
+              *, ffmpeg: bool = True) -> CapturedSignals:
+    """Run DownloadTask.run() synchronously against a mocked yt-dlp."""
+    signals = dl.DownloadSignals()
+    captured = CapturedSignals()
+    captured.bind(signals)
+    task = dl.DownloadTask(request, signals)
+    with patch("app.downloader.ffmpeg_available", return_value=ffmpeg), \
+            patch("app.downloader.yt_dlp.YoutubeDL", _fake_ydl(download_impl)):
+        task.run()
+    return captured
+
+
+class TestDownloadTaskStatus:
+    """Regression tests for the false-``Completed`` bug.
+
+    ``Completed`` may only ever be claimed after the output file verifiably
+    exists on disk with nonzero size; otherwise the task must be ``Failed``.
+    """
+
+    def test_download_returns_ok_but_no_file_emits_failed_not_completed(self, tmp_path):
+        # yt-dlp reports success, but postprocessing (ffmpeg merge) silently
+        # produced nothing on disk. The task must NOT claim "Completed".
+        captured = _run_task(
+            _make_request(tmp_path),
+            download_impl=lambda self, urls: None,
+        )
+        assert not captured.completed
+        assert captured.failed, "a missing output file must surface as a failure"
+        message, detail = captured.failed[-1]
+        assert message
+        assert "no output file" in message.lower()
+
+    def test_download_raises_mid_merge_emits_failed_not_completed(self, tmp_path):
+        # The merge step raises (simulating an ffmpeg failure): status must be
+        # a real failure with a non-empty message, never "Completed".
+        def fail_mid_merge(self, urls):
+            raise dl.yt_dlp.utils.DownloadError(
+                "ERROR: Postprocessing: ffmpeg exited with code 1"
+            )
+
+        captured = _run_task(_make_request(tmp_path), fail_mid_merge)
+        assert not captured.completed
+        assert captured.failed, "a merge exception must surface as a failure"
+        message, detail = captured.failed[-1]
+        assert message and detail
+        assert "ffmpeg" in message.lower()
+
+    def test_unrelated_file_in_folder_does_not_fake_completion(self, tmp_path):
+        # A stale media file from some OTHER download sitting in the folder must
+        # never be claimed as this download's output.
+        stale = tmp_path / "totally-different-video.mp4"
+        stale.write_bytes(b"x" * 1024)
+
+        captured = _run_task(
+            _make_request(tmp_path),
+            download_impl=lambda self, urls: None,
+        )
+        assert not captured.completed
+        assert captured.failed
+        assert "no output file" in captured.failed[-1][0].lower()
+
+    def test_ffmpeg_preflight_refuses_merge_without_ffmpeg(self, tmp_path):
+        # Format requires merging, but ffmpeg is missing: refuse up front and
+        # never even attempt the download.
+        invoked = []
+
+        def download_impl(self, urls):
+            invoked.append(urls)
+            return None
+
+        captured = _run_task(_make_request(tmp_path), download_impl, ffmpeg=False)
+        assert invoked == [], "download() must not be called when ffmpeg is missing"
+        assert not captured.completed
+        assert captured.failed
+        assert "ffmpeg" in captured.failed[-1][0].lower()
+
+    def test_verified_output_file_emits_completed(self, tmp_path):
+        # Positive control: when the output file truly exists on disk, the task
+        # may claim "Completed" with that exact path.
+        expected = tmp_path / "My Test Video.mp4"
+
+        def download_impl(self, urls):
+            expected.write_bytes(b"x" * 10)
+            return None
+
+        captured = _run_task(_make_request(tmp_path), download_impl)
+        assert not captured.failed
+        assert captured.completed == [str(expected)]
+
+    def test_completed_requires_nonzero_size(self, tmp_path):
+        # A zero-byte file is not a real output: must stay Failed.
+        expected = tmp_path / "My Test Video.mp4"
+        expected.write_bytes(b"")
+
+        captured = _run_task(
+            _make_request(tmp_path),
+            download_impl=lambda self, urls: None,
+        )
+        assert not captured.completed
+        assert captured.failed
+        assert "no output file" in captured.failed[-1][0].lower()
+
+
+class TestVerifyOutput:
+    def test_accepts_candidate_from_hooks(self, tmp_path):
+        task = dl.DownloadTask(_make_request(tmp_path), dl.DownloadSignals())
+        target = tmp_path / "real.mp4"
+        target.write_bytes(b"x" * 5)
+        found = task._verify_output([target], _make_request(tmp_path))
+        assert found == target
+
+    def test_rejects_zero_byte_candidate(self, tmp_path):
+        task = dl.DownloadTask(_make_request(tmp_path), dl.DownloadSignals())
+        target = tmp_path / "empty.mp4"
+        target.write_bytes(b"")
+        assert task._verify_output([target], _make_request(tmp_path)) is None
+
+    def test_flattens_list_filepaths(self, tmp_path):
+        task = dl.DownloadTask(_make_request(tmp_path), dl.DownloadSignals())
+        target = tmp_path / "merged.mp4"
+        target.write_bytes(b"x" * 5)
+        found = task._verify_output([["not-there.mp4", str(target)]], _make_request(tmp_path))
+        assert found
 
 
 class TestFriendlyErrors:

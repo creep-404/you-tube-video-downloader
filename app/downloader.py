@@ -20,12 +20,14 @@ messages and surface a friendly, actionable error instead of a stack trace.
 from __future__ import annotations
 
 import errno
+import os
+import re
 import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, Iterator, List, Optional
 
 import yt_dlp
 
@@ -63,6 +65,23 @@ EMPTY_PROGRESS = {"percent": 0.0, "speed": 0.0, "eta": 0.0, "downloaded": 0.0, "
 
 def status_label(status: str) -> str:
     return _STATUS_LABELS.get(status, status.title())
+
+
+def _as_path(value: object) -> Optional[Path]:
+    """Best-effort convert a yt-dlp filename field to a Path (or None).
+
+    yt-dlp occasionally reports ``filepath``/``filename`` as a list of paths
+    (e.g. for merged/converted outputs), so this is deliberately defensive:
+    a non-path value must never crash the hook that collects candidates.
+    """
+    if isinstance(value, os.PathLike):
+        text = os.fspath(value)
+    elif isinstance(value, (str, bytes)):
+        raw = value if isinstance(value, str) else value.decode("utf-8", "replace")
+        text = raw.strip()
+    else:
+        return None
+    return Path(text) if text else None
 
 
 # ---------------------------------------------------------------------------
@@ -119,6 +138,7 @@ def build_ydl_opts(
     *,
     fetch_only: bool = False,
     progress_hook: Optional[Callable[[dict], None]] = None,
+    postprocessor_hook: Optional[Callable[[dict], None]] = None,
     stop_event: Optional[threading.Event] = None,
     audio_only: bool = False,
     audio_format: str = "mp3",
@@ -164,6 +184,8 @@ def build_ydl_opts(
         opts["progress_hooks"] = [lambda d: progress_hook(probe_stop(d, stop_event))]
     elif progress_hook is not None:
         opts["progress_hooks"] = [progress_hook]
+    if postprocessor_hook is not None:
+        opts["postprocessor_hooks"] = [postprocessor_hook]
 
     if audio_only:
         final_format = best_audio_selector(audio_format)
@@ -406,8 +428,12 @@ class DownloadTask(QRunnable):
             "stage": "started",
             "filename": "",
         }
+        # Candidate output paths collected from hooks; used to VERIFY the file
+        # actually landed on disk before reporting "Completed".
+        final_candidates: List[Path] = []
 
         def hook(d: dict) -> None:
+            """Progress hook: display only. NEVER emits 'Completed'."""
             if self.stop_event.is_set():
                 d["abort"] = True  # type: ignore
             if self._paused.is_set():
@@ -419,6 +445,8 @@ class DownloadTask(QRunnable):
             if self._paused.is_set():
                 props["stage"] = "paused"
             elif status == "finished":
+                # Raw stream download finished; merging/postprocessing is still
+                # pending, so this is NOT completion.
                 props["status"] = ST_PROCESSING
                 props["stage"] = "merging"
                 props["percent"] = 99.9
@@ -430,14 +458,45 @@ class DownloadTask(QRunnable):
             props["percent"] = (downloaded / total * 100.0) if total else 0.0
             props["speed"] = float(d.get("speed") or 0)
             props["eta"] = float(d.get("eta") or 0)
-            props["filename"] = d.get("filename") or props["filename"]
+            fname = d.get("filename") or (d.get("info_dict") or {}).get("filepath")
+            path = _as_path(fname)
+            if path:
+                props["filename"] = str(path)
+                final_candidates.append(path)
             self.signals.progress.emit(dict(props))
 
+        def post_hook(d: dict) -> None:
+            """Postprocessor hook: track final merged/converted filenames."""
+            info = d.get("info_dict") or {}
+            fname = info.get("filepath") or info.get("_filename")
+            path = _as_path(fname)
+            if path:
+                final_candidates.append(path)
+            if d.get("status") == "finished":
+                props["status"] = ST_PROCESSING
+                props["stage"] = "postprocessing"
+                self.signals.progress.emit(dict(props))
+
         selector = request.choice.selector if request.choice else "bestvideo+bestaudio/best"
+
+        # -- ffmpeg pre-flight ----------------------------------------------
+        # Merging video-only + audio-only streams, extracting audio, or
+        # embedding subtitles requires ffmpeg. Fail fast with a clear message
+        # instead of failing mid-merge.
+        needs_ffmpeg = request.audio_only or ("+" in selector) or request.embed_subtitles
+        if needs_ffmpeg and not ffmpeg_available():
+            self.signals.failed.emit(
+                "ffmpeg is not installed. Install ffmpeg to merge video/audio "
+                "separately (see Settings → Check for ffmpeg), then retry.",
+                "ffmpeg not found",
+            )
+            return
+
         try:
             opts = build_ydl_opts(
                 request.out_dir,
                 progress_hook=hook,
+                postprocessor_hook=post_hook,
                 stop_event=self.stop_event,
                 audio_only=request.audio_only,
                 audio_format=request.audio_format,
@@ -463,14 +522,24 @@ class DownloadTask(QRunnable):
                 return
             message = str(exc)
             lowered = message.lower()
-            if "ffmpeg" in lowered and "not installed" in lowered:
-                message = ("ffmpeg is not installed. Install ffmpeg to merge video/audio "
-                           "separately, then retry.")
-            elif "no space left" in lowered:
+            if "ffmpeg" in lowered:
+                # Specific, actionable error for every ffmpeg failure — never
+                # a generic one, and never a false "Completed".
+                if "not installed" in lowered:
+                    detail = ("ffmpeg is not installed. Install ffmpeg to merge "
+                              "video/audio separately, then retry.")
+                else:
+                    detail = ("ffmpeg failed while processing the video (merging/converting "
+                              "streams). The output file was not created — check your "
+                              "ffmpeg installation and retry.")
+                self.signals.failed.emit(detail, message)
+                return
+            if "no space left" in lowered:
                 message = "Not enough disk space on the destination drive."
             self.signals.failed.emit(friendly_ytdlp_error(message, request.url), message)
             return
         except Exception as exc:  # noqa: BLE001
+            # Never swallow: any exception is a failure, never a false success.
             if self.stop_event.is_set():
                 self.signals.stopped.emit("cancel")
                 return
@@ -481,24 +550,113 @@ class DownloadTask(QRunnable):
             self.signals.stopped.emit("cancel")
             return
 
-        # Guess the produced file path: prefer the field-progress filename,
-        # else derive from the sanitized title so the UI can open the file.
-        final_path = self._resolve_output(
-            out_dir=request.out_dir,
-            title=request.title,
-            ext=request.audio_format if request.audio_only else None,
-        )
+        # -- verify the output file truly exists before claiming success ------
+        final_path = self._verify_output(final_candidates, request)
+        if final_path is None:
+            self.signals.failed.emit(
+                "Download reported success but no output file was found on disk — "
+                "check that ffmpeg is installed and the destination folder is writable.",
+                "output file missing",
+            )
+            return
+
         self.signals.completed.emit(str(final_path))
 
-    def _resolve_output(self, out_dir: Path, title: str, ext: Optional[str]) -> Path:
-        """Guess the produced file path; yt-dlp usually matches this pattern."""
-        safe = sanitize_filename(title)
-        if ext:
-            return Path(out_dir) / f"{safe}.{ext}"
-        for candidate in Path(out_dir).glob(f"{safe}.*"):
-            if candidate.suffix.lower() in {".mp4", ".webm", ".mkv", ".mp4", ".mov"}:
-                return candidate
-        return Path(out_dir) / safe
+    _MEDIA_SUFFIXES = {".mp4", ".m4a", ".webm", ".mkv", ".mov", ".3gp", ".mp3", ".wav"}
+
+    def _verify_output(self, candidates: List[Path], request: DownloadRequest) -> Optional[Path]:
+        """Return a real output file for THIS download, or None.
+
+        ``Completed`` may only be claimed for a file that verifiably exists with
+        nonzero size at this exact moment. A file that merely happens to sit in
+        the destination folder from an *unrelated* download is never accepted.
+        """
+        checked: set = set()
+        for cand in candidates:
+            for candidate in self._iter_paths(cand):
+                if not candidate or candidate in checked:
+                    continue
+                checked.add(candidate)
+                found = self._existing_nonempty(candidate)
+                if found:
+                    return found
+
+        for candidate in self._expected_outputs(request):
+            if candidate in checked:
+                continue
+            checked.add(candidate)
+            found = self._existing_nonempty(candidate)
+            if found:
+                return found
+        return None
+
+    @staticmethod
+    def _iter_paths(value: object) -> Iterator[Path]:
+        """Flatten a yt-dlp filename field (str / Path / list / tuple)."""
+        if isinstance(value, (str, bytes, os.PathLike)):
+            path = _as_path(value)
+            if path:
+                yield path
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                yield from DownloadTask._iter_paths(item)
+
+    def _expected_outputs(self, request: DownloadRequest) -> Iterator[Path]:
+        """Candidate file names THIS download should have produced.
+
+        Derived from the sanitized title so we never claim an unrelated media
+        file (a stale leftover from another video) as the output.
+        """
+        title = sanitize_filename(request.title)
+        out_dir = Path(request.out_dir)
+        suffix = set(self._MEDIA_SUFFIXES)
+
+        if request.audio_only:
+            ext = (request.audio_format or "mp3").lower()
+            yield out_dir / f"{title}.{ext}"
+
+        try:
+            for p in out_dir.glob(f"{title}.*"):
+                if p.suffix.lower() in suffix:
+                    yield p
+        except OSError:
+            pass
+
+        # Last resort: any leftover file whose stem matches the sanitized title.
+        if title:
+            try:
+                for p in out_dir.iterdir():
+                    try:
+                        if (p.is_file() and p.suffix.lower() in suffix
+                                and self._stem_matches(p.stem, title)):
+                            yield p
+                    except OSError:
+                        continue
+            except OSError:
+                return
+
+    @staticmethod
+    def _stem_matches(stem: str, title: str) -> bool:
+        """Does ``stem`` plausibly belong to ``title``?
+
+        yt-dlp and our sanitizer can differ on punctuation (e.g. '/' becomes
+        '-' with yt-dlp but a space here), so compare on a normalized basis.
+        """
+        if not stem or not title:
+            return False
+        norm_stem = re.sub(r"[^a-z0-9]+", " ", stem.lower()).strip()
+        norm_title = re.sub(r"[^a-z0-9]+", " ", title.lower()).strip()
+        return bool(norm_title) and norm_stem.startswith(norm_title)
+
+    @staticmethod
+    def _existing_nonempty(path: Path) -> Optional[Path]:
+        """Return ``path`` if it exists and is larger than zero bytes."""
+        try:
+            if path.exists() and path.stat().st_size > 0:
+                return path
+        except OSError:
+            return None
+        return None
 
 
 # ---------------------------------------------------------------------------
