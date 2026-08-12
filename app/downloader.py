@@ -19,6 +19,7 @@ messages and surface a friendly, actionable error instead of a stack trace.
 
 from __future__ import annotations
 
+import errno
 import subprocess
 import threading
 import time
@@ -304,6 +305,21 @@ def friendly_ytdlp_error(message: str, url: str = "") -> str:
     return clean[:400] or "Unknown error."
 
 
+def _os_error_message(exc: OSError, out_dir: Path) -> str:
+    """Friendly message for local write failures (permissions, disk, drives)."""
+    err = getattr(exc, "errno", None)
+    if err == errno.ENOSPC:
+        return "Not enough disk space on the destination drive."
+    if err == errno.EROFS:
+        return "The destination is read-only — pick a different folder."
+    if err == errno.EACCES or err == errno.EPERM:
+        return f"The destination folder is not writable: {out_dir}"
+    if isinstance(exc, FileNotFoundError):
+        return (f"Cannot write to {out_dir} — the folder may have been removed "
+                "or the drive is no longer connected.")
+    return f"Cannot write files to {out_dir} ({exc})."
+
+
 # ---------------------------------------------------------------------------
 # Missing ffmpeg detection
 # ---------------------------------------------------------------------------
@@ -418,30 +434,40 @@ class DownloadTask(QRunnable):
             self.signals.progress.emit(dict(props))
 
         selector = request.choice.selector if request.choice else "bestvideo+bestaudio/best"
-        opts = build_ydl_opts(
-            request.out_dir,
-            progress_hook=hook,
-            stop_event=self.stop_event,
-            audio_only=request.audio_only,
-            audio_format=request.audio_format,
-            audio_bitrate=request.audio_bitrate,
-            selector=selector,
-            subtitles=request.subtitles,
-            subtitle_language=request.subtitle_language,
-            embed_subtitles=request.embed_subtitles,
-        )
-
         try:
+            opts = build_ydl_opts(
+                request.out_dir,
+                progress_hook=hook,
+                stop_event=self.stop_event,
+                audio_only=request.audio_only,
+                audio_format=request.audio_format,
+                audio_bitrate=request.audio_bitrate,
+                selector=selector,
+                subtitles=request.subtitles,
+                subtitle_language=request.subtitle_language,
+                embed_subtitles=request.embed_subtitles,
+            )
             with yt_dlp.YoutubeDL(opts) as ydl:
                 ydl.download([request.url])
+        except (OSError, PermissionError) as exc:
+            if self.stop_event.is_set():
+                self.signals.stopped.emit("cancel")
+                return
+            self.signals.failed.emit(
+                _os_error_message(exc, request.out_dir), str(exc)
+            )
+            return
         except yt_dlp.utils.DownloadError as exc:
             if self.stop_event.is_set():
                 self.signals.stopped.emit("cancel")
                 return
             message = str(exc)
-            if "ffmpeg" in message.lower() and "not installed" in message.lower():
+            lowered = message.lower()
+            if "ffmpeg" in lowered and "not installed" in lowered:
                 message = ("ffmpeg is not installed. Install ffmpeg to merge video/audio "
                            "separately, then retry.")
+            elif "no space left" in lowered:
+                message = "Not enough disk space on the destination drive."
             self.signals.failed.emit(friendly_ytdlp_error(message, request.url), message)
             return
         except Exception as exc:  # noqa: BLE001

@@ -125,6 +125,29 @@ class TestFetchInfo:
         assert info["title"] == "Hi"
 
 
+class TestOErrorMessage:
+    def test_enospc(self):
+        exc = OSError(28, "No space left on device")
+        assert "Not enough disk space" in dl._os_error_message(exc, Path("X:/"))
+        assert "Not enough disk space" in dl._os_error_message(exc, Path("C:/data"))
+
+    def test_read_only(self):
+        exc = OSError(30, "Read-only file system")
+        assert "read-only" in dl._os_error_message(exc, Path("/mnt/drive"))
+
+    def test_permission_denied(self):
+        exc = PermissionError(13, "Permission denied")
+        assert "not writable" in dl._os_error_message(exc, Path("C:/locked"))
+
+    def test_file_not_found_drive_gone(self):
+        exc = FileNotFoundError(2, "No such file or directory")
+        assert "removed" in dl._os_error_message(exc, Path("Z:/media"))
+
+    def test_generic_oserror(self):
+        exc = OSError(5, "Input/output error")
+        assert "Cannot write files" in dl._os_error_message(exc, Path("/tmp"))
+
+
 class TestFfmpegDetection:
     def test_available_on_windows_os_run(self):
         # On this machine ffmpeg may or may not exist; only check it doesn't blow up.

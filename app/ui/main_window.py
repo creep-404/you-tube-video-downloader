@@ -2,22 +2,26 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import webbrowser
+from dataclasses import replace
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMessageBox,
     QPushButton,
     QScrollArea,
     QVBoxLayout,
@@ -86,6 +90,7 @@ class MainWindow(QWidget):
         self._task_of: Dict[DownloadCard, DownloadTask] = {}
         self._fetch_thread: Optional[FetchThread] = None
         self._current_palette = palette_for(self.config.theme)
+        self._save_cancel_reason: Optional[str] = None
 
         self.manager = DownloadManager(max_concurrent=self.config.max_concurrent)
 
@@ -341,6 +346,7 @@ class MainWindow(QWidget):
         actions = QHBoxLayout()
         hint = QLabel("Pick a format, then add it to the queue.")
         hint.setObjectName("metaLabel")
+        self._preview_hint = hint
         actions.addWidget(hint)
         actions.addStretch(1)
         add_btn = QPushButton("Add to Queue")
@@ -427,6 +433,12 @@ class MainWindow(QWidget):
         sel_row.addWidget(select_all)
         sel_row.addWidget(select_none)
         sel_row.addStretch(1)
+        self.pl_ask_each_cb = QCheckBox("Ask for each item individually")
+        self.pl_ask_each_cb.setToolTip(
+            "Pick a save location for every selected item instead of one folder "
+            "for the whole batch."
+        )
+        sel_row.addWidget(self.pl_ask_each_cb)
         self._preview_layout.addLayout(sel_row)
 
         # ---- checklist
@@ -472,7 +484,10 @@ class MainWindow(QWidget):
         action_row = QHBoxLayout()
         self._pl_count_label = QLabel("")
         self._pl_count_label.setObjectName("metaLabel")
+        self._pl_action_hint = QLabel("")
+        self._pl_action_hint.setObjectName("metaLabel")
         action_row.addWidget(self._pl_count_label)
+        action_row.addWidget(self._pl_action_hint)
         action_row.addStretch(1)
         add_btn = QPushButton("Add Selected to Queue")
         add_btn.setObjectName("primary")
@@ -500,17 +515,36 @@ class MainWindow(QWidget):
         audio_only = choice.kind == "audio"
         subtitle = self.pl_sub_check.isChecked()
         lang = self.pl_sub_lang.currentText()
+        ask_each = self.pl_ask_each_cb.isChecked()
         total = len(self._pl_items)
+        selected = [it for it in self._pl_items if it.checkState() == Qt.Checked]
+
+        batch_dir: Optional[Path] = None
+        if not ask_each and self.config.ask_save_location:
+            if not selected:
+                self._update_pl_count()
+                return
+            batch_dir = self._resolve_output_dir(choice)
+            if batch_dir is None:
+                self._flash_save_cancelled()
+                return
+
         added = 0
-        for item in self._pl_items:
-            if item.checkState() != Qt.Checked:
-                continue
+        for i, item in enumerate(selected):
+            item_dir: Optional[Path] = batch_dir
+            if ask_each:
+                item_dir = self._resolve_output_dir(choice)
+                if item_dir is None:
+                    self._flash_save_cancelled(one_of_many=True)
+                    continue
             url = item.data(Qt.UserRole)
             title = item.data(Qt.UserRole + 1) or "Untitled"
             self._queue(url, title, choice,
                         audio_only=audio_only, subtitle=subtitle, lang=lang,
+                        out_dir=item_dir,
                         playlist_index=added, playlist_count=total)
             added += 1
+        self._update_pl_count()
 
     # -------------------------------------------------------------- queue
 
@@ -522,6 +556,10 @@ class MainWindow(QWidget):
         audio_only = choice.kind == "audio"
         subtitle = self.subtitle_check.isChecked()
         lang = self.sub_lang_combo.currentText() or "en"
+        out_dir = self._resolve_output_dir(choice)
+        if out_dir is None:
+            self._flash_save_cancelled()
+            return
         self._queue(
             info.get("url"),
             info.get("title", "Untitled"),
@@ -529,12 +567,114 @@ class MainWindow(QWidget):
             audio_only=audio_only,
             subtitle=subtitle,
             lang=lang,
+            out_dir=out_dir,
         )
+
+    # -- save-location helpers -------------------------------------------
+
+    def _resolve_output_dir(self, choice: FormatChoice) -> Optional[Path]:
+        """Return the destination folder for a download.
+
+        Returns ``None`` when the user cancels the folder dialog or the chosen
+        folder is unusable / has too little free space. A precise reason is
+        stored in ``self._save_cancel_reason`` for the caller to display.
+        """
+        if not self.config.ask_save_location:
+            return ensure_dir(self.config.resolved_download_dir)
+        path = self._pick_folder()
+        if path is None:
+            return None
+        if not self._warn_low_disk(path, choice.filesize):
+            self._save_cancel_reason = "Save cancelled — not enough free space on the chosen drive."
+            return None
+        return path
+
+    def _pick_folder(self) -> Optional[Path]:
+        """Show the native folder picker (starting from the last-used folder).
+
+        Validates writability; returns the chosen path or ``None`` on cancel.
+        """
+        start = self.config.last_used_folder or str(self.config.resolved_download_dir)
+        chosen = QFileDialog.getExistingDirectory(self, "Choose save location", start)
+        if not chosen:
+            return None
+        path = Path(chosen)
+        error = self._folder_usable(path)
+        if error:
+            self._save_cancel_reason = error
+            return None
+        self.config.last_used_folder = str(path)
+        self.config.save()
+        return path
+
+    def _folder_usable(self, path: Path) -> Optional[str]:
+        """Return an error string if ``path`` can't be written to, else None."""
+        try:
+            ensure_dir(path)
+            probe = path / f".probe-{os.getpid()}"
+            probe.touch(exist_ok=True)
+            probe.unlink(missing_ok=True)
+        except PermissionError:
+            return f"The selected folder is not writable: {path}"
+        except OSError as exc:
+            return f"Cannot write to the selected folder ({exc})."
+        return None
+
+    def _warn_low_disk(self, path: Path, estimated_size: Optional[float]) -> bool:
+        """Warn when the estimated download size exceeds free space on ``path``.
+
+        Returns True to continue, False to cancel (user picked No).
+        """
+        if not estimated_size or estimated_size <= 0:
+            return True
+        try:
+            usage = shutil.disk_usage(path)
+        except OSError:
+            return True
+        if estimated_size < usage.free:
+            return True
+        needed = human_bytes(estimated_size)
+        available = human_bytes(usage.free)
+        answer = QMessageBox.warning(
+            self,
+            "Not enough free space",
+            f"{available} free on {path}, but the selected format needs ~{needed}.\n"
+            f"Continue anyway?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        return answer == QMessageBox.Yes
+
+    def _flash_save_cancelled(self, one_of_many: bool = False) -> None:
+        """Show why the save was cancelled (or a generic line) in the preview."""
+        message = self._save_cancel_reason or (
+            "Save cancelled for one item — it was not added." if one_of_many
+            else "Save cancelled — nothing added to the queue."
+        )
+        self._save_cancel_reason = None
+        self._flash_preview_message(message)
+
+    def _flash_preview_message(self, text: str) -> None:
+        """Show a brief inline message in the preview panel, then revert."""
+        video_hint = getattr(self, "_preview_hint", None)
+        if video_hint is not None:
+            self._preview_hint.setText(text)
+            QTimer.singleShot(
+                4500,
+                lambda: self._preview_hint.setText(
+                    "Pick a format, then add it to the queue."
+                ),
+            )
+        pl_hint = getattr(self, "_pl_action_hint", None)
+        if pl_hint is not None:
+            self._pl_action_hint.setText(text)
+            QTimer.singleShot(4500, lambda: self._pl_action_hint.setText(""))
 
     def _queue(self, url: str, title: str, choice: FormatChoice, *,
                audio_only: bool, subtitle: bool, lang: str,
+               out_dir: Optional[Path] = None,
                playlist_index: int = 0, playlist_count: int = 0) -> DownloadCard:
-        out_dir = ensure_dir(self.config.resolved_download_dir)
+        out_dir = out_dir or ensure_dir(self.config.resolved_download_dir)
         request = DownloadRequest(
             url=url,
             title=title,
@@ -555,7 +695,8 @@ class MainWindow(QWidget):
 
         size_hint = choice.size_label
         sub_line = choice.label + (f"  ·  ~{size_hint}" if size_hint else "")
-        card = DownloadCard(url=url, title=title, subtitle=sub_line, signals=signals)
+        card = DownloadCard(url=url, title=title, subtitle=sub_line,
+                            save_dir=out_dir, signals=signals)
         if self._preview_info and self._preview_info["type"] == "video":
             card.set_thumbnail(self._preview_info.get("thumbnail"))
 
@@ -579,6 +720,25 @@ class MainWindow(QWidget):
 
     def _retry(self, card: DownloadCard, old_task: DownloadTask,
                request: DownloadRequest) -> None:
+        out_dir = request.out_dir
+        if not self.config.ask_save_location:
+            # Keep the previous behavior: always default / survive a missing folder.
+            try:
+                ensure_dir(out_dir)
+            except OSError:
+                out_dir = ensure_dir(self.config.resolved_download_dir)
+        elif self._folder_usable(out_dir) is not None:
+            # Original folder is unusable/disconnected → re-prompt for a new one.
+            chosen = self._pick_folder()
+            if chosen is None:
+                card.error_label.setText("Save cancelled — retry aborted.")
+                card.error_label.show()
+                card._set_status("failed")
+                card.retry_btn.setEnabled(True)
+                return
+            out_dir = chosen
+
+        request = replace(request, out_dir=out_dir)
         signals = DownloadSignals(parent=self.manager)
         new_task = DownloadTask(request, signals)
         card.signals = signals

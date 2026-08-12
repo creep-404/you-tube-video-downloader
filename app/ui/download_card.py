@@ -84,6 +84,7 @@ class DownloadCard(QFrame):
         url: str,
         title: str,
         subtitle: str = "",
+        save_dir: Optional[Path] = None,
         signals: Optional[DownloadSignals] = None,
         parent=None,
     ) -> None:
@@ -92,6 +93,7 @@ class DownloadCard(QFrame):
         self.url = url
         self.title = title
         self.signals = signals or DownloadSignals()
+        self.save_dir: Optional[Path] = Path(save_dir) if save_dir else None
         self._paused = False
         self._failed_detail = ""
         self.final_path: Optional[Path] = None
@@ -130,6 +132,10 @@ class DownloadCard(QFrame):
 
         self.meta_label = QLabel(subtitle or "Preparing…")
         self.meta_label.setObjectName("metaLabel")
+        if self.save_dir:
+            self.meta_label.setToolTip(
+                f"{self.meta_label.text()}\nSave location: {self.save_dir}"
+            )
         info.addWidget(self.meta_label)
 
         self.progress_bar = QProgressBar()

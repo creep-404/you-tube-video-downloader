@@ -40,6 +40,8 @@ DEFAULT_SETTINGS: Dict = {
     "subtitle_language": "en",
     "embed_subtitles": False,
     "theme": "system",
+    "ask_save_location": True,
+    "last_used_folder": "",
 }
 
 
@@ -53,6 +55,8 @@ class Config:
     subtitle_language: str = "en"
     embed_subtitles: bool = False
     theme: str = "system"
+    ask_save_location: bool = True
+    last_used_folder: str = ""
 
     # -- persistence -------------------------------------------------------
 
@@ -145,6 +149,15 @@ class SettingsDialog(QDialog):
         self.max_concurrent.setRange(1, 5)
         self.max_concurrent.setValue(3)
         dl_form.addRow("Max concurrent downloads:", self.max_concurrent)
+
+        self.ask_save_cb = self._checkbox(
+            "Ask where to save each download"
+        )
+        self.ask_save_cb.setToolTip(
+            "When enabled, a folder picker appears each time you add an item "
+            "to the queue. When disabled, downloads always go to the default folder."
+        )
+        dl_form.addRow("", self.ask_save_cb)
         root.addWidget(dl_group)
 
         # ---- Audio group ---------------------------------------------------
@@ -262,6 +275,7 @@ class SettingsDialog(QDialog):
         lidx = self.sub_lang_combo.findText(cfg.subtitle_language)
         self.sub_lang_combo.setCurrentIndex(max(0, lidx))
         self.embed_audio_cb.setChecked(cfg.embed_subtitles)
+        self.ask_save_cb.setChecked(cfg.ask_save_location)
         tradition = {"Dark": "dark", "Light": "light", "System": "system"}
         tidx = self.theme_combo.findText(next(k for k, v in tradition.items() if v == cfg.theme))
         if tidx < 0:
@@ -277,6 +291,7 @@ class SettingsDialog(QDialog):
         self.config.audio_bitrate = self.audio_bitrate_combo.currentText()
         self.config.subtitle_language = self.sub_lang_combo.currentText()
         self.config.embed_subtitles = self.embed_audio_cb.isChecked()
+        self.config.ask_save_location = self.ask_save_cb.isChecked()
         self.config.theme = next(k for k, v in tradition.items() if v == self.theme_combo.currentText())
         self.config.save()
         self.accept()
