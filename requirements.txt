@@ -1,0 +1,10 @@
+# Runtime
+yt-dlp>=2024.1.0
+PySide6>=6.6
+requests>=2.31
+
+# Development / testing
+pytest>=7.4
+
+# Packaging helpers (optional)
+# pyinstaller>=6.0
