@@ -218,6 +218,7 @@ def build_qss(palette: Palette) -> str:
     QLabel#sectionLabel {{ font-size: 14px; font-weight: 600; color: {p.text}; }}
     QLabel#metaLabel {{ color: {p.text_secondary}; }}
     QLabel#errorLabel {{ color: {p.danger}; }}
+    QLabel#noteLabel {{ color: {s['paused']}; }}
     QLabel#statusBadge {{
         border-radius: 9px;
         padding: 3px 10px;

@@ -10,7 +10,7 @@ to request one of those entries.
 
 Format selector strings use yt-dlp syntax, e.g.:
 
-    bestvideo[height<=1080][ext=mp4]+bestaudio[acodec~=aac]/best[height<=1080]
+    bestvideo[height<=1080]+bestaudio/best[height<=1080]
 """
 
 from __future__ import annotations
@@ -210,14 +210,29 @@ def describe_audio(f: dict, acodec: str) -> str:
 # Composite / convenience selectors
 # ---------------------------------------------------------------------------
 
-def highest_video_selector(max_height: Optional[int] = None, ext: str = "mp4") -> str:
-    """Best-quality selector, optionally capped at ``max_height``."""
+def merged_video_selector(max_height: Optional[int] = None) -> str:
+    """Best merged DASH selector with a progressive fallback.
+
+    ``bestvideo[height<=H]+bestaudio/best[height<=H]`` prefers the best separate
+    (video-only) stream at/under ``H`` merged with the best audio, and only falls
+    back to a combined/progressive ``best`` stream when no video-only stream meets
+    the cap. A bare ``best`` alone would silently cap at whatever low resolution
+    YouTube publishes progressive formats at (often 480p), ignoring the higher
+    DASH streams.
+    """
     height_part = f"[height<={max_height}]" if max_height else ""
-    ext_part = f"[ext={ext}]"
-    return (
-        f"bestvideo{height_part}{ext_part}+bestaudio[acodec~=aac]"
-        f"/best{height_part}{ext_part}"
-    )
+    return f"bestvideo{height_part}+bestaudio/best{height_part}"
+
+
+def highest_video_selector(max_height: Optional[int] = None, ext: str = "mp4") -> str:
+    """Best-quality merged selector, optionally capped at ``max_height``.
+
+    ``ext`` is kept for backwards compatibility but no longer hard-constrains the
+    video side: a fixed ``[ext=mp4]`` filter can silently drop the true
+    resolution when only a webm/VP9 DASH stream exists at that height, forcing
+    yt-dlp down to a low-res progressive fallback.
+    """
+    return merged_video_selector(max_height)
 
 
 def best_audio_selector(preferred_ext: str = "mp3") -> str:
@@ -228,10 +243,10 @@ def best_audio_selector(preferred_ext: str = "mp3") -> str:
 def default_choices() -> List[FormatChoice]:
     """Fallback dropdown entries if yt-dlp returns nothing useful."""
     return [
-        FormatChoice("Best video (MP4)", highest_video_selector(None, "mp4")[:0] or "bestvideo+bestaudio/best", "combined"),
-        FormatChoice("1080p MP4 (with audio)", "bestvideo[height<=1080][ext=mp4]+bestaudio[acodec~=aac]/best[height<=1080]", "combined", height=1080),
-        FormatChoice("720p MP4 (with audio)", "bestvideo[height<=720][ext=mp4]+bestaudio[acodec~=aac]/best[height<=720]", "combined", height=720),
-        FormatChoice("480p MP4 (with audio)", "bestvideo[height<=480][ext=mp4]+bestaudio[acodec~=aac]/best[height<=480]", "combined", height=480),
+        FormatChoice("Best video (MP4)", merged_video_selector(), "combined"),
+        FormatChoice("1080p MP4 (with audio)", merged_video_selector(1080), "combined", height=1080),
+        FormatChoice("720p MP4 (with audio)", merged_video_selector(720), "combined", height=720),
+        FormatChoice("480p MP4 (with audio)", merged_video_selector(480), "combined", height=480),
         FormatChoice("Audio only (MP4/M4A output)", "bestaudio/best", "audio"),
     ]
 
@@ -279,14 +294,17 @@ def build_quality_choices(raw_formats: Sequence[dict]) -> List[FormatChoice]:
     """Produce a tidy dropdown: 'Best' first, then one entry per resolution,
     then the audio-only entry.
 
-    Each resolution entry uses a *merged* yt-dlp selector, e.g.
-    ``bestvideo[height<=1080][ext=mp4]+bestaudio[acodec~=aac]/best[height<=1080]``
-    so the result plays everywhere and is labelled like ``'1080p MP4 (with audio)'``.
+    Resolutions come from the actual formats available for *this* video, so a
+    quality tier is only offered when a real stream (progressive OR video-only)
+    exists at that height. Each entry uses a merged DASH selector with a
+    progressive fallback (see ``merged_video_selector``) so the selected tier
+    resolves to its true resolution whenever a video-only stream exists, never
+    silently dropping to a lower-progressive format.
     """
     choices: List[FormatChoice] = [
         FormatChoice(
             label="Best available — maximum quality",
-            selector="bestvideo+bestaudio/best",
+            selector=merged_video_selector(),
             kind="combined",
             filesize=None,
         )
@@ -324,10 +342,7 @@ def build_quality_choices(raw_formats: Sequence[dict]) -> List[FormatChoice]:
         filesize = _effective_size(rep)
         if filesize and not is_combined:
             filesize += _ESTIMATED_AUDIO_SIZE
-        selector = (
-            f"bestvideo[height<={height}][ext={ext}]"
-            f"+bestaudio[acodec~=aac]/best[height<={height}]"
-        )
+        selector = merged_video_selector(height)
         choices.append(
             FormatChoice(
                 label=label,

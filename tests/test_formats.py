@@ -1,5 +1,8 @@
 """Tests for app/formats.py (pure parsing, no network)."""
 
+from types import SimpleNamespace
+from typing import Optional
+
 from app import formats
 from app.formats import FormatChoice
 
@@ -15,6 +18,42 @@ def _raw_fmts():
         {"format_id": "18", "ext": "mp4", "height": 360, "vcodec": "avc1",
          "acodec": "mp4a", "abr": 96, "tbr": 500, "fps": 30, "filesize": 12_000_000},
     ]
+
+
+def _progressive_plus_dash():
+    """A 480p progressive stream plus higher DASH video-only streams (webm/VP9,
+    so any ``[ext=mp4]`` video filter would fail to find them)."""
+    return [
+        {"format_id": "v720", "ext": "webm", "height": 720, "vcodec": "vp9",
+         "acodec": "none", "tbr": 2000, "protocol": "https"},
+        {"format_id": "v1080", "ext": "webm", "height": 1080, "vcodec": "vp9",
+         "acodec": "none", "tbr": 4000, "protocol": "https"},
+        {"format_id": "a140", "ext": "m4a", "vcodec": "none", "acodec": "mp4a",
+         "abr": 128, "protocol": "https"},
+        {"format_id": "p480", "ext": "mp4", "height": 480, "vcodec": "avc1",
+         "acodec": "mp4a", "abr": 96, "tbr": 900, "protocol": "https"},
+    ]
+
+
+def _resolve_selector(selector: str, formats_) -> Optional[SimpleNamespace]:
+    """Resolve a yt-dlp format selector against ``formats_`` using yt-dlp's own
+    format-selection engine, so the test verifies real behavior, not string shape.
+    """
+    import yt_dlp
+
+    ydl = yt_dlp.YoutubeDL({
+        "format": selector,
+        "quiet": True,
+        "no_warnings": True,
+        "merge_output_format": "mp4",
+    })
+    resolve = ydl.build_format_selector(selector)
+    result = next(iter(resolve({"formats": formats_, "has_merged_format": False})), None)
+    if result is None:
+        return None
+    reqs = result.get("requested_formats") or []
+    ids = [r["format_id"] for r in reqs] or [result.get("format_id")]
+    return SimpleNamespace(height=result.get("height"), format_ids=ids)
 
 
 class TestParseFormats:
@@ -108,3 +147,53 @@ class TestHelpers:
     def test_to_json(self):
         data = formats.to_json(formats.parse_formats(_raw_fmts()))
         assert '"kind"' in data
+
+
+class TestSelectorResolutionBug:
+    """Regression: a selected quality tier must never silently resolve to a
+    lower progressive format when a DASH video-only stream exists at that height.
+    """
+
+    def test_bare_best_caps_at_progressive(self):
+        # Documents the failure mode: bare ``best`` only matches combined
+        # (progressive) streams, capping at 480p even though 1080p DASH exists.
+        resolved = _resolve_selector("best[height<=720]", _progressive_plus_dash())
+        assert resolved is not None
+        assert resolved.height == 480
+
+    def test_720p_resolves_to_video_only_merge_not_progressive(self):
+        choices = formats.build_quality_choices(_progressive_plus_dash())
+        by_h = {c.height: c for c in choices}
+        selector = by_h[720].selector
+        # Primary target is the merged video-only + audio streams...
+        assert "bestvideo[height<=720]" in selector
+        assert "+bestaudio" in selector
+        # ...and resolving it really yields the 720p video + its audio stream.
+        resolved = _resolve_selector(selector, _progressive_plus_dash())
+        assert resolved is not None
+        assert resolved.height == 720
+        assert set(resolved.format_ids) == {"v720", "a140"}
+
+    def test_best_quality_resolves_to_max_dash_not_progressive(self):
+        selector = formats.build_quality_choices(_progressive_plus_dash())[0].selector
+        assert selector.startswith("bestvideo+bestaudio")
+        resolved = _resolve_selector(selector, _progressive_plus_dash())
+        assert resolved is not None
+        assert resolved.height == 1080
+
+    def test_no_video_tier_uses_bare_best_selector(self):
+        for c in formats.build_quality_choices(_progressive_plus_dash()):
+            if c.kind == "combined":
+                assert c.selector.startswith("bestvideo")
+
+    def test_default_choices_use_merged_selector(self):
+        for c in formats.default_choices():
+            if c.kind == "combined":
+                assert c.selector.startswith("bestvideo")
+                assert "+bestaudio" in c.selector
+
+    def test_resolution_only_offered_when_stream_exists(self):
+        # Remove the 1080p stream: the dropdown must not offer 1080p anymore.
+        fmts = [f for f in _progressive_plus_dash() if f["format_id"] != "v1080"]
+        heights = {c.height for c in formats.build_quality_choices(fmts) if c.height}
+        assert heights == {480, 720}

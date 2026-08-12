@@ -165,6 +165,8 @@ def build_ydl_opts(
         "concurrent_fragment_downloads": 4,
         "socket_timeout": 30,
         "continuedl": True,
+        # Merged DASH video+audio always lands in a consistent MP4 container.
+        "merge_output_format": "mp4",
     }
 
     if fetch_only:
@@ -431,6 +433,34 @@ class DownloadTask(QRunnable):
         # Candidate output paths collected from hooks; used to VERIFY the file
         # actually landed on disk before reporting "Completed".
         final_candidates: List[Path] = []
+        # What yt-dlp actually resolved to (from the merged info dicts in hooks),
+        # used to surface an honest note when it falls below the chosen tier.
+        resolved_height: Optional[int] = None
+        resolved_format_id: str = ""
+
+        def capture_resolution(info: dict) -> None:
+            """Record the resolved video height/format_id for the selected stream."""
+            nonlocal resolved_height, resolved_format_id
+            if not isinstance(info, dict):
+                return
+            height = info.get("height")
+            if isinstance(height, int) and height > 0:
+                resolved_height = height
+            fid = info.get("format_id")
+            if fid:
+                resolved_format_id = str(fid)
+            # Merged outputs: the actual video stream lives in requested_formats.
+            videos = [
+                r for r in (info.get("requested_formats") or [])
+                if isinstance(r, dict) and (r.get("vcodec") or "none") != "none"
+            ]
+            if videos:
+                height = videos[0].get("height")
+                if isinstance(height, int) and height > 0:
+                    resolved_height = height
+                fid = videos[0].get("format_id")
+                if fid:
+                    resolved_format_id = str(fid)
 
         def hook(d: dict) -> None:
             """Progress hook: display only. NEVER emits 'Completed'."""
@@ -459,6 +489,7 @@ class DownloadTask(QRunnable):
             props["speed"] = float(d.get("speed") or 0)
             props["eta"] = float(d.get("eta") or 0)
             fname = d.get("filename") or (d.get("info_dict") or {}).get("filepath")
+            capture_resolution(d.get("info_dict") or {})
             path = _as_path(fname)
             if path:
                 props["filename"] = str(path)
@@ -468,6 +499,7 @@ class DownloadTask(QRunnable):
         def post_hook(d: dict) -> None:
             """Postprocessor hook: track final merged/converted filenames."""
             info = d.get("info_dict") or {}
+            capture_resolution(info)
             fname = info.get("filepath") or info.get("_filename")
             path = _as_path(fname)
             if path:
@@ -559,6 +591,17 @@ class DownloadTask(QRunnable):
                 "output file missing",
             )
             return
+
+        # -- be honest about resolution mismatches ----------------------------
+        props["resolved_height"] = resolved_height
+        props["format_id"] = resolved_format_id
+        target = request.choice.height if request.choice else None
+        if target and resolved_height and resolved_height < target - 100:
+            props["notice"] = (
+                f"Note: true {target}p not available for this video — "
+                f"downloaded at {resolved_height}p instead."
+            )
+            self.signals.progress.emit(dict(props))
 
         self.signals.completed.emit(str(final_path))
 

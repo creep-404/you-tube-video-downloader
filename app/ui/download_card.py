@@ -138,6 +138,12 @@ class DownloadCard(QFrame):
             )
         info.addWidget(self.meta_label)
 
+        self.note_label = QLabel("")
+        self.note_label.setObjectName("noteLabel")
+        self.note_label.setWordWrap(True)
+        self.note_label.hide()
+        info.addWidget(self.note_label)
+
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
@@ -242,6 +248,10 @@ class DownloadCard(QFrame):
 
     def _on_progress(self, d: dict) -> None:
         self._last_progress = d
+        notice = d.get("notice")
+        if notice:
+            self.note_label.setText(str(notice))
+            self.note_label.show()
         percent = float(d.get("percent", 0) or 0)
         self.progress_bar.setValue(min(100, int(percent)))
         self.percent_label.setText(f"{percent:.1f}%")

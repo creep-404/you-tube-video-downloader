@@ -1,6 +1,7 @@
 """Tests for app/downloader.py — yt-dlp and network calls are mocked."""
 
 import threading
+from dataclasses import replace
 from pathlib import Path
 from typing import Callable, List
 from unittest.mock import patch
@@ -153,6 +154,43 @@ class TestDownloadTaskStatus:
         captured = _run_task(_make_request(tmp_path), download_impl)
         assert not captured.failed
         assert captured.completed == [str(expected)]
+
+    def test_resolution_downgrade_surfaces_note_on_card(self, tmp_path):
+        # User asked for 720p but only a 480p stream is resolveable: the card
+        # must be told (progress "notice"), and the task still completes with the
+        # honest lower-resolution file.
+        expected = tmp_path / "My Test Video.mp4"
+        request = replace(
+            _make_request(tmp_path),
+            choice=FormatChoice(
+                label="720p MP4 (with audio)",
+                selector="bestvideo[height<=720]+bestaudio/best[height<=720]",
+                kind="combined",
+                height=720,
+            ),
+        )
+
+        def download_impl(self, urls):
+            expected.write_bytes(b"x" * 10)
+            for hook in self.opts["progress_hooks"]:
+                hook({
+                    "status": "finished",
+                    "filename": str(expected),
+                    "info_dict": {
+                        "format_id": "p480",
+                        "height": 480,
+                        "filepath": str(expected),
+                    },
+                })
+            return None
+
+        captured = _run_task(request, download_impl)
+        assert not captured.failed
+        assert captured.completed == [str(expected)]
+        notes = [p for p in captured.progress if p.get("notice")]
+        assert notes, "a resolution downgrade must emit a notice on the card"
+        assert "480p" in notes[-1]["notice"]
+        assert "720p" in notes[-1]["notice"]
 
     def test_completed_requires_nonzero_size(self, tmp_path):
         # A zero-byte file is not a real output: must stay Failed.
